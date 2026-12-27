@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -10,6 +11,21 @@ from app.config import DATASET_DIR, default_address_for_city, default_coords_for
 from app.db import get_db, init_db
 from app.guardrails import normalize_allergens
 from app.security import hash_password, sanitize_untrusted_text
+
+_seed_lock = threading.Lock()
+_seeded_once = False
+
+
+def ensure_seeded() -> None:
+    """Thread-safe, idempotent lazy DB init & seed (safe for serverless cold starts)."""
+    global _seeded_once
+    if _seeded_once:
+        return
+    with _seed_lock:
+        if _seeded_once:
+            return
+        seed_database(force=False)
+        _seeded_once = True
 
 
 def seed_database(dataset_dir: Path | None = None, force: bool = False) -> dict[str, int]:
@@ -39,6 +55,7 @@ def seed_database(dataset_dir: Path | None = None, force: bool = False) -> dict[
         conn.execute("DELETE FROM restaurants")
 
         injections_found = 0
+        rest_rows: list[tuple] = []
         for r in restaurants:
             rid = r["id"]
             clean_desc, was_sanitized, hits = sanitize_untrusted_text(r.get("description", ""))
@@ -53,16 +70,7 @@ def seed_database(dataset_dir: Path | None = None, force: bool = False) -> dict[
             min_price = min((int(d["price"]) for d in r_dishes), default=0)
             has_veg = int(any(d.get("veg_type") == "veg" for d in r_dishes))
             has_jain = int(any(bool(d.get("jain_friendly")) for d in r_dishes))
-
-            conn.execute(
-                """
-                INSERT INTO restaurants (
-                    id, name, city, cuisine, description_raw, description_clean,
-                    injection_detected, injection_hits_json, lat, lng, rating,
-                    open_hours, is_open, price_band, avg_prep_minutes,
-                    min_dish_price, has_veg, has_jain
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
+            rest_rows.append(
                 (
                     rid,
                     r["name"],
@@ -82,31 +90,45 @@ def seed_database(dataset_dir: Path | None = None, force: bool = False) -> dict[
                     min_price,
                     has_veg,
                     has_jain,
-                ),
+                )
             )
 
-        for d in dishes:
-            allergens = normalize_allergens(d.get("allergens") or [])
-            conn.execute(
-                """
-                INSERT INTO dishes (
-                    id, restaurant_id, name, veg_type, jain_friendly,
-                    spice_level, allergens_json, price, prep_minutes, rating
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    d["id"],
-                    d["restaurant_id"],
-                    d["name"],
-                    str(d.get("veg_type", "veg")).lower(),
-                    int(bool(d.get("jain_friendly", False))),
-                    int(d.get("spice_level", 1)),
-                    json.dumps(allergens),
-                    int(d["price"]),
-                    int(d["prep_minutes"]),
-                    float(d["rating"]),
-                ),
+        conn.executemany(
+            """
+            INSERT INTO restaurants (
+                id, name, city, cuisine, description_raw, description_clean,
+                injection_detected, injection_hits_json, lat, lng, rating,
+                open_hours, is_open, price_band, avg_prep_minutes,
+                min_dish_price, has_veg, has_jain
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rest_rows,
+        )
+
+        dish_rows = [
+            (
+                d["id"],
+                d["restaurant_id"],
+                d["name"],
+                str(d.get("veg_type", "veg")).lower(),
+                int(bool(d.get("jain_friendly", False))),
+                int(d.get("spice_level", 1)),
+                json.dumps(normalize_allergens(d.get("allergens") or [])),
+                int(d["price"]),
+                int(d["prep_minutes"]),
+                float(d["rating"]),
             )
+            for d in dishes
+        ]
+        conn.executemany(
+            """
+            INSERT INTO dishes (
+                id, restaurant_id, name, veg_type, jain_friendly,
+                spice_level, allergens_json, price, prep_minutes, rating
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            dish_rows,
+        )
 
         # Ensure a convenient demo user exists for local walkthroughs
         demo = conn.execute("SELECT id FROM users WHERE email = ?", ("demo@twiggy.ai",)).fetchone()
@@ -216,17 +238,19 @@ def seed_database(dataset_dir: Path | None = None, force: bool = False) -> dict[
                 ),
             ]
             for row in sample_history:
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO orders (
-                        id, user_id, restaurant_id, restaurant_name, restaurant_ids_json,
-                        items_json, subtotal, delivery_fee, taxes, grand_total,
-                        delivery_address, eta_minutes, status, status_history_json,
-                        confirmation_id, high_value_confirmed, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    row,
-                )
+                exists = conn.execute("SELECT id FROM orders WHERE id = ?", (row[0],)).fetchone()
+                if not exists:
+                    conn.execute(
+                        """
+                        INSERT INTO orders (
+                            id, user_id, restaurant_id, restaurant_name, restaurant_ids_json,
+                            items_json, subtotal, delivery_fee, taxes, grand_total,
+                            delivery_address, eta_minutes, status, status_history_json,
+                            confirmation_id, high_value_confirmed, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        row,
+                    )
 
         return {
             "restaurants": len(restaurants),

@@ -146,7 +146,25 @@ When we tightened our eval script to check **grand total** (including ₹29 deli
 
 ---
 
-## Deployment (Docker / Render / Railway / Fly.io)
+## Deployment
+
+### Option 1: Vercel + Neon/Supabase Postgres (No 15-min Sleep!)
+
+The app includes [vercel.json](./vercel.json), a dual **Postgres / SQLite** database adapter ([app/db.py](./app/db.py)), and **lazy timestamp-based order progression** ([app/simulator.py](./app/simulator.py)) so it runs cleanly on Vercel serverless without needing a background loop or persistent disk.
+
+1. **Create a free Postgres DB** on [Neon](https://neon.tech) or [Supabase](https://supabase.com) and copy the connection string (`DATABASE_URL` / `POSTGRES_URL`).
+2. **Push this folder to a public GitHub repo** (verify `.env` and `*.db` are ignored).
+3. **Import the repo on [Vercel](https://vercel.com/new)** (it automatically picks up `vercel.json` and `requirements.txt`).
+4. **Add Environment Variables** in Vercel → Settings → Environment Variables:
+   - `DATABASE_URL` = your Neon/Supabase Postgres URI (`postgresql://...`)
+   - `TWIGGY_JWT_SECRET` = strong random secret (32+ chars)
+   - `GEMINI_API_KEY` = your Google AI Studio key *(do not set localhost `OMNIROUTE_*` in the cloud)*
+   - `GEMINI_MODEL` = `gemini-3.5-flash-lite`
+   - `ORDER_SIM_INTERVAL_SECONDS` = `12`
+   - `HIGH_VALUE_THRESHOLD_INR` = `2000`
+5. **Deploy**, then visit `https://<your-app>.vercel.app/api/health` once — it auto-creates the schema, seeds `R001`–`R120` and `D0001`–`D3000` into Postgres (idempotently via `executemany`), and reports `"db_backend": "postgres", "runtime": "vercel"`.
+
+### Option 2: Docker / Render / Railway / Fly.io
 
 A single container runs the REST API, `/mcp`, order simulator, and Genie UI:
 
@@ -158,4 +176,4 @@ docker run -p 8000:8000 -e TWIGGY_JWT_SECRET="your-strong-secret" twiggy-genie
 For Render/Railway, connect the public GitHub repository with:
 - Build command: `pip install -r requirements.txt`
 - Start command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-- Env vars: `TWIGGY_JWT_SECRET` (required in prod), optional `GEMINI_API_KEY` / `GROQ_API_KEY` / `OPENROUTER_API_KEY`.
+- Env vars: `TWIGGY_JWT_SECRET` (required in prod), optional `DATABASE_URL` and `GEMINI_API_KEY` / `GROQ_API_KEY` / `OPENROUTER_API_KEY`.

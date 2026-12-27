@@ -42,7 +42,7 @@ from app.guardrails import (
     validate_dish_for_user,
 )
 from app.security import create_access_token, hash_password, verify_password
-from app.simulator import CANCELLABLE_STATES, broker
+from app.simulator import CANCELLABLE_STATES, broker, sync_order_status
 
 
 class CommerceError(Exception):
@@ -1032,19 +1032,29 @@ def list_orders(user_id: str, limit: int = 20) -> list[dict[str, Any]]:
             "SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
             (user_id, int(limit)),
         ).fetchall()
-        return [row_to_order(r) for r in rows]
+    orders: list[dict[str, Any]] = []
+    for r in rows:
+        order = row_to_order(r)
+        if order["status"] in ("PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY"):
+            synced = sync_order_status(order["id"], user_id=user_id)
+            if synced:
+                order = synced
+        orders.append(order)
+    return orders
 
 
 def track_order(user_id: str, order_id: str) -> dict[str, Any]:
     oid = order_id.strip().upper()
-    with get_db() as conn:
-        row = conn.execute(
-            "SELECT * FROM orders WHERE UPPER(id) = ? AND user_id = ?",
-            (oid, user_id),
-        ).fetchone()
-        if not row:
-            raise CommerceError(f"Order '{order_id}' not found.", code="ORDER_NOT_FOUND", status_code=404)
-        order = row_to_order(row)
+    order = sync_order_status(oid, user_id=user_id)
+    if not order:
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT * FROM orders WHERE UPPER(id) = ? AND user_id = ?",
+                (oid, user_id),
+            ).fetchone()
+            if not row:
+                raise CommerceError(f"Order '{order_id}' not found.", code="ORDER_NOT_FOUND", status_code=404)
+            order = row_to_order(row)
     return {
         "ok": True,
         "order": order,
@@ -1055,6 +1065,7 @@ def track_order(user_id: str, order_id: str) -> dict[str, Any]:
 
 def cancel_order(user_id: str, order_id: str, reason: str = "Cancelled by user") -> dict[str, Any]:
     oid = order_id.strip().upper()
+    sync_order_status(oid, user_id=user_id)
     now = int(time.time())
     with get_db() as conn:
         row = conn.execute(

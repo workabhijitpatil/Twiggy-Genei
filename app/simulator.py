@@ -76,6 +76,46 @@ def advance_order_status(order_id: str, user_id: str | None = None) -> dict[str,
     return order
 
 
+def sync_order_status(order_id: str, user_id: str | None = None) -> dict[str, Any] | None:
+    """Lazily advance an order based on elapsed time since created_at (serverless-friendly).
+
+    Works identically on Vercel (no background loop needed) and locally.
+    """
+    if ORDER_SIM_INTERVAL_SECONDS <= 0:
+        return None
+    now = int(time.time())
+    with get_db() as conn:
+        if user_id:
+            row = conn.execute("SELECT * FROM orders WHERE UPPER(id) = UPPER(?) AND user_id = ?", (order_id, user_id)).fetchone()
+        else:
+            row = conn.execute("SELECT * FROM orders WHERE UPPER(id) = UPPER(?)", (order_id,)).fetchone()
+        if not row:
+            return None
+        current = row["status"]
+        if current not in ORDER_LIFECYCLE or current == "DELIVERED":
+            return row_to_order(row)
+
+        created_at = int(row["created_at"])
+        cur_idx = ORDER_LIFECYCLE.index(current)
+        target_idx = min(len(ORDER_LIFECYCLE) - 1, int(max(0, now - created_at) // ORDER_SIM_INTERVAL_SECONDS))
+        if target_idx <= cur_idx:
+            return row_to_order(row)
+
+        history = json.loads(row["status_history_json"] or "[]")
+        for step in range(cur_idx + 1, target_idx + 1):
+            step_ts = min(now, int(created_at + step * ORDER_SIM_INTERVAL_SECONDS))
+            history.append({"status": ORDER_LIFECYCLE[step], "timestamp": step_ts})
+        next_status = ORDER_LIFECYCLE[target_idx]
+        conn.execute(
+            "UPDATE orders SET status = ?, status_history_json = ?, updated_at = ? WHERE id = ?",
+            (next_status, json.dumps(history), now, row["id"]),
+        )
+        updated = conn.execute("SELECT * FROM orders WHERE id = ?", (row["id"],)).fetchone()
+        order = row_to_order(updated)
+    broker.publish(order)
+    return order
+
+
 def tick_active_orders(min_age_seconds: float | None = None) -> list[dict[str, Any]]:
     """Advance all non-terminal orders older than min_age_seconds."""
     interval = ORDER_SIM_INTERVAL_SECONDS if min_age_seconds is None else min_age_seconds

@@ -19,7 +19,8 @@ from app.agent import (
     get_time_of_day_suggestions,
     stream_agent_turn,
 )
-from app.config import CITY_CENTROIDS, HIGH_VALUE_THRESHOLD_INR
+from app.config import CITY_CENTROIDS, HIGH_VALUE_THRESHOLD_INR, IS_VERCEL
+from app.db import is_postgres
 from app.mcp_server import build_mcp_server, create_mcp_http_app
 from app.schemas import (
     AddToCartRequest,
@@ -35,7 +36,7 @@ from app.schemas import (
     UpdateCartItemRequest,
 )
 from app.security import verify_access_token
-from app.seed import seed_database
+from app.seed import ensure_seeded
 from app.simulator import advance_order_status, broker, run_simulator_loop
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -47,9 +48,10 @@ authed_mcp_app = create_mcp_http_app(mcp_server)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    seed_database()
+    ensure_seeded()
     stop_event = asyncio.Event()
-    sim_task = asyncio.create_task(run_simulator_loop(stop_event))
+    # On Vercel serverless, order statuses progress lazily on read via sync_order_status()
+    sim_task = None if IS_VERCEL else asyncio.create_task(run_simulator_loop(stop_event))
     try:
         # Enter FastMCP session manager lifespan if present
         sm = getattr(mcp_server, "session_manager", None)
@@ -60,11 +62,12 @@ async def lifespan(app: FastAPI):
             yield
     finally:
         stop_event.set()
-        sim_task.cancel()
-        try:
-            await sim_task
-        except asyncio.CancelledError:
-            pass
+        if sim_task is not None:
+            sim_task.cancel()
+            try:
+                await sim_task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(
@@ -116,6 +119,14 @@ def optional_user(authorization: str | None = Header(default=None)) -> dict[str,
 # ---------------------------------------------------------------------------
 # Health & Meta
 # ---------------------------------------------------------------------------
+@app.middleware("http")
+async def lazy_init_middleware(request: Request, call_next):
+    # Guarantees schema & dataset exist even if a serverless runtime skips lifespan
+    if not request.url.path.startswith("/static/"):
+        ensure_seeded()
+    return await call_next(request)
+
+
 @app.get("/api/health")
 def health():
     llm = detect_llm_config()
@@ -123,6 +134,8 @@ def health():
         "ok": True,
         "service": "twiggy-genie",
         "mcp_endpoint": "/mcp",
+        "db_backend": "postgres" if is_postgres() else "sqlite",
+        "runtime": "vercel" if IS_VERCEL else "standard",
         "cities": sorted(CITY_CENTROIDS.keys()),
         "high_value_threshold_inr": HIGH_VALUE_THRESHOLD_INR,
         "llm_mode": f"{llm['provider']}:{llm['model']}" if llm else "deterministic_local",
@@ -335,18 +348,29 @@ async def stream_order_status(order_id: str, token: str | None = Query(default=N
 
     async def event_gen():
         q = broker.subscribe(oid)
+        last_status = initial["status"]
         try:
             yield f"event: status\ndata: {json.dumps(initial)}\n\n"
-            if initial["status"] in ("DELIVERED", "CANCELLED"):
+            if last_status in ("DELIVERED", "CANCELLED"):
                 return
+            poll_timeout = 6.0 if IS_VERCEL else 20.0
             while True:
                 try:
-                    update = await asyncio.wait_for(q.get(), timeout=20.0)
+                    update = await asyncio.wait_for(q.get(), timeout=poll_timeout)
+                    last_status = update["status"]
                     yield f"event: status\ndata: {json.dumps(update)}\n\n"
-                    if update["status"] in ("DELIVERED", "CANCELLED"):
+                    if last_status in ("DELIVERED", "CANCELLED"):
                         return
                 except asyncio.TimeoutError:
-                    yield ": keepalive\n\n"
+                    # On serverless/multi-instance Postgres, check lazy progression on poll
+                    refreshed = commerce.track_order(uid, oid)["order"]
+                    if refreshed["status"] != last_status:
+                        last_status = refreshed["status"]
+                        yield f"event: status\ndata: {json.dumps(refreshed)}\n\n"
+                        if last_status in ("DELIVERED", "CANCELLED"):
+                            return
+                    else:
+                        yield ": keepalive\n\n"
         finally:
             broker.unsubscribe(oid, q)
 

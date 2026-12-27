@@ -7,7 +7,15 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
-DB_PATH = Path(os.getenv("TWIGGY_DB_PATH", str(BASE_DIR / "twiggy.db")))
+IS_VERCEL = bool(os.getenv("VERCEL"))
+DATABASE_URL = (
+    os.getenv("DATABASE_URL")
+    or os.getenv("POSTGRES_URL")
+    or os.getenv("POSTGRES_URL_NON_POOLING")
+    or ""
+).strip()
+DEFAULT_DB_FILE = Path("/tmp/twiggy.db") if IS_VERCEL else (BASE_DIR / "twiggy.db")
+DB_PATH = Path(os.getenv("TWIGGY_DB_PATH", str(DEFAULT_DB_FILE)))
 DATASET_DIR = Path(os.getenv("TWIGGY_DATASET_DIR", str(BASE_DIR / "dataset" / "twiggy_genie_v1")))
 JWT_SECRET = os.getenv("TWIGGY_JWT_SECRET", "twiggy-genie-dev-secret-change-in-prod-2026")
 JWT_ALGORITHM = "HS256"
