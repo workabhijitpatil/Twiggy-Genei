@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Twiggy Group Order</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <style>
+    body { overflow-y: auto; padding: 28px 16px; }
+    .wrap { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 720px) { .grid2 { grid-template-columns: 1fr; } }
+    .dish-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px; border-radius: 9px; background: var(--bg-elev); border: 1px solid var(--border); margin-bottom: 6px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
+      <div class="brand" style="border:none;">
+        <div class="brand-logo">T</div>
+        <div class="brand-text">
+          <h1 id="gTitle">Group Order</h1>
+          <span id="gMeta">Loading…</span>
+        </div>
+      </div>
+      <a href="/" class="btn btn-sm">← Back to Genie</a>
+    </div>
+
+    <div class="grid2">
+      <div class="panel-card">
+        <div class="panel-label"><span>Add Your Dish</span></div>
+        <div class="field">
+          <label>Your Name</label>
+          <input type="text" id="memberName" placeholder="e.g. Rohan" />
+        </div>
+        <div class="field">
+          <label>Pick Restaurant</label>
+          <select id="restSelect"></select>
+        </div>
+        <div id="dishList" style="max-height:360px; overflow-y:auto;"></div>
+      </div>
+
+      <div class="panel-card">
+        <div class="panel-label">
+          <span>Group Basket</span>
+          <span class="pill accent" id="gTotal">₹0</span>
+        </div>
+        <div id="basketList" style="font-size:12.5px; color:var(--text-muted);">No items yet.</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const code = location.pathname.split("/").pop();
+    const $ = (id) => document.getElementById(id);
+
+    async function loadGroup() {
+      const g = await fetch(`/api/groups/${code}`).then((r) => r.json());
+      if (!g.ok) { $("gTitle").textContent = "Group Not Found"; return; }
+      $("gTitle").textContent = g.title;
+      $("gMeta").textContent = `Code: ${g.code} · City: ${g.city} · ${g.member_count} friend(s) · ${g.item_count} item(s)`;
+      $("gTotal").textContent = `₹${g.subtotal}`;
+      $("basketList").innerHTML = g.items.length
+        ? g.items.map((i) => `<div class="dish-row"><div><strong>${i.member_name}</strong>: ${i.quantity}× ${i.dish_name}<br/><small style="color:var(--text-dim)">${i.restaurant_name}</small></div><strong>₹${i.line_total}</strong></div>`).join("")
+        : "No items added yet. Be the first!";
+
+      if (!$("restSelect").options.length) {
+        const rs = await fetch(`/api/restaurants?city=${encodeURIComponent(g.city)}&only_open=true&limit=20`).then((r) => r.json());
+        $("restSelect").innerHTML = (rs.restaurants || []).map((r) => `<option value="${r.id}">${r.name} (${r.cuisine}, ⭐${r.rating})</option>`).join("");
+        $("restSelect").onchange = loadMenu;
+        loadMenu();
+      }
+    }
+
+    async function loadMenu() {
+      const rid = $("restSelect").value;
+      if (!rid) return;
+      const m = await fetch(`/api/restaurants/${rid}/menu`).then((r) => r.json());
+      $("dishList").innerHTML = (m.dishes || []).slice(0, 12).map((d) => `
+        <div class="dish-row">
+          <div>
+            <div style="font-weight:600; font-size:12.5px;">${d.name}</div>
+            <small style="color:var(--text-muted)">${d.veg_type} · 🌶${d.spice_level}/5 · ₹${d.price}</small>
+          </div>
+          <button class="btn btn-primary btn-sm" data-dish="${d.id}">Add</button>
+        </div>`).join("");
+      $("dishList").querySelectorAll("button[data-dish]").forEach((b) => {
+        b.onclick = async () => {
+          const name = $("memberName").value.trim() || "Friend";
+          const res = await fetch(`/api/groups/${code}/items`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ member_name: name, dish_id: b.getAttribute("data-dish"), quantity: 1 }),
+          });
+          if (!res.ok) { const e = await res.json(); alert(e.error || "Could not add"); return; }
+          loadGroup();
+        };
+      });
+    }
+
+    loadGroup();
+  </script>
+</body>
+</html>

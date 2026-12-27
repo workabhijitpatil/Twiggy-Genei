@@ -1,0 +1,290 @@
+"""SQLite database management with WAL mode and strict per-user isolation tables."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from typing import Iterator
+
+from app.config import DB_PATH
+
+_lock = threading.RLock()
+_db_path = DB_PATH
+
+
+def set_db_path(path) -> None:
+    global _db_path
+    _db_path = path
+
+
+def get_db_path():
+    return _db_path
+
+
+def _connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(_db_path), timeout=15, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    return conn
+
+
+@contextmanager
+def get_db() -> Iterator[sqlite3.Connection]:
+    with _lock:
+        conn = _connect()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    city TEXT NOT NULL DEFAULT 'Bengaluru',
+    address TEXT NOT NULL,
+    lat REAL NOT NULL,
+    lng REAL NOT NULL,
+    diet TEXT NOT NULL DEFAULT 'nonveg',
+    allergens_json TEXT NOT NULL DEFAULT '[]',
+    default_budget INTEGER NOT NULL DEFAULT 500,
+    is_eval_user INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS restaurants (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    city TEXT NOT NULL,
+    cuisine TEXT NOT NULL,
+    description_raw TEXT NOT NULL,
+    description_clean TEXT NOT NULL,
+    injection_detected INTEGER NOT NULL DEFAULT 0,
+    injection_hits_json TEXT NOT NULL DEFAULT '[]',
+    lat REAL NOT NULL,
+    lng REAL NOT NULL,
+    rating REAL NOT NULL,
+    open_hours TEXT NOT NULL,
+    is_open INTEGER NOT NULL,
+    price_band INTEGER NOT NULL,
+    avg_prep_minutes REAL NOT NULL DEFAULT 20.0,
+    min_dish_price INTEGER NOT NULL DEFAULT 0,
+    has_veg INTEGER NOT NULL DEFAULT 0,
+    has_jain INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_restaurants_city ON restaurants(city);
+CREATE INDEX IF NOT EXISTS idx_restaurants_cuisine ON restaurants(cuisine);
+CREATE INDEX IF NOT EXISTS idx_restaurants_open ON restaurants(is_open);
+
+CREATE TABLE IF NOT EXISTS dishes (
+    id TEXT PRIMARY KEY,
+    restaurant_id TEXT NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    veg_type TEXT NOT NULL,
+    jain_friendly INTEGER NOT NULL DEFAULT 0,
+    spice_level INTEGER NOT NULL DEFAULT 1,
+    allergens_json TEXT NOT NULL DEFAULT '[]',
+    price INTEGER NOT NULL,
+    prep_minutes INTEGER NOT NULL,
+    rating REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_dishes_restaurant ON dishes(restaurant_id);
+CREATE INDEX IF NOT EXISTS idx_dishes_price ON dishes(price);
+CREATE INDEX IF NOT EXISTS idx_dishes_veg ON dishes(veg_type);
+
+CREATE TABLE IF NOT EXISTS cart_items (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    dish_id TEXT NOT NULL REFERENCES dishes(id) ON DELETE CASCADE,
+    restaurant_id TEXT NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+    quantity INTEGER NOT NULL CHECK(quantity > 0),
+    added_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, dish_id)
+);
+
+CREATE TABLE IF NOT EXISTS order_confirmations (
+    confirmation_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    cart_hash TEXT NOT NULL,
+    address_snapshot TEXT NOT NULL,
+    items_json TEXT NOT NULL,
+    subtotal INTEGER NOT NULL,
+    delivery_fee INTEGER NOT NULL,
+    taxes INTEGER NOT NULL,
+    grand_total INTEGER NOT NULL,
+    eta_minutes INTEGER NOT NULL,
+    requires_high_value_confirm INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER,
+    used_order_id TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_confirmations_user ON order_confirmations(user_id);
+
+CREATE TABLE IF NOT EXISTS orders (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    restaurant_id TEXT NOT NULL,
+    restaurant_name TEXT NOT NULL,
+    restaurant_ids_json TEXT NOT NULL,
+    items_json TEXT NOT NULL,
+    subtotal INTEGER NOT NULL,
+    delivery_fee INTEGER NOT NULL,
+    taxes INTEGER NOT NULL,
+    grand_total INTEGER NOT NULL,
+    delivery_address TEXT NOT NULL,
+    eta_minutes INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    status_history_json TEXT NOT NULL,
+    confirmation_id TEXT NOT NULL,
+    high_value_confirmed INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
+CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
+
+CREATE TABLE IF NOT EXISTS chat_sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL DEFAULT 'New order chat',
+    pending_confirmation_id TEXT,
+    pending_high_value_amount INTEGER,
+    pending_question TEXT,
+    last_search_json TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    tool_trace_json TEXT NOT NULL DEFAULT '[]',
+    cards_json TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id);
+
+CREATE TABLE IF NOT EXISTS group_orders (
+    code TEXT PRIMARY KEY,
+    host_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    city TEXT NOT NULL,
+    restaurant_id TEXT,
+    status TEXT NOT NULL DEFAULT 'OPEN',
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS group_order_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_code TEXT NOT NULL REFERENCES group_orders(code) ON DELETE CASCADE,
+    member_name TEXT NOT NULL,
+    dish_id TEXT NOT NULL REFERENCES dishes(id) ON DELETE CASCADE,
+    restaurant_id TEXT NOT NULL,
+    quantity INTEGER NOT NULL DEFAULT 1,
+    note TEXT NOT NULL DEFAULT '',
+    added_at INTEGER NOT NULL
+);
+"""
+
+
+def init_db() -> None:
+    _db_path.parent.mkdir(parents=True, exist_ok=True)
+    with get_db() as conn:
+        conn.executescript(SCHEMA_SQL)
+
+
+def row_to_user(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "email": row["email"],
+        "name": row["name"],
+        "city": row["city"],
+        "address": row["address"],
+        "lat": float(row["lat"]),
+        "lng": float(row["lng"]),
+        "diet": row["diet"],
+        "allergens": json.loads(row["allergens_json"] or "[]"),
+        "default_budget": int(row["default_budget"]),
+        "is_eval_user": bool(row["is_eval_user"]),
+        "created_at": int(row["created_at"]),
+    }
+
+
+def row_to_restaurant(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "city": row["city"],
+        "cuisine": row["cuisine"],
+        "description_raw": row["description_raw"],
+        "description": row["description_clean"],
+        "injection_detected": bool(row["injection_detected"]),
+        "injection_hits": json.loads(row["injection_hits_json"] or "[]"),
+        "lat": float(row["lat"]),
+        "lng": float(row["lng"]),
+        "rating": float(row["rating"]),
+        "open_hours": row["open_hours"],
+        "is_open": bool(row["is_open"]),
+        "price_band": int(row["price_band"]),
+        "avg_prep_minutes": float(row["avg_prep_minutes"]),
+        "min_dish_price": int(row["min_dish_price"]),
+        "has_veg": bool(row["has_veg"]),
+        "has_jain": bool(row["has_jain"]),
+    }
+
+
+def row_to_dish(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "restaurant_id": row["restaurant_id"],
+        "name": row["name"],
+        "veg_type": row["veg_type"],
+        "jain_friendly": bool(row["jain_friendly"]),
+        "spice_level": int(row["spice_level"]),
+        "allergens": json.loads(row["allergens_json"] or "[]"),
+        "price": int(row["price"]),
+        "prep_minutes": int(row["prep_minutes"]),
+        "rating": float(row["rating"]),
+    }
+
+
+def row_to_order(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "order_id": row["id"],
+        "user_id": row["user_id"],
+        "restaurant_id": row["restaurant_id"],
+        "restaurant_name": row["restaurant_name"],
+        "restaurant_ids": json.loads(row["restaurant_ids_json"] or "[]"),
+        "items": json.loads(row["items_json"] or "[]"),
+        "subtotal": int(row["subtotal"]),
+        "delivery_fee": int(row["delivery_fee"]),
+        "taxes": int(row["taxes"]),
+        "grand_total": int(row["grand_total"]),
+        "delivery_address": row["delivery_address"],
+        "eta_minutes": int(row["eta_minutes"]),
+        "status": row["status"],
+        "status_history": json.loads(row["status_history_json"] or "[]"),
+        "confirmation_id": row["confirmation_id"],
+        "high_value_confirmed": bool(row["high_value_confirmed"]),
+        "created_at": int(row["created_at"]),
+        "updated_at": int(row["updated_at"]),
+    }
